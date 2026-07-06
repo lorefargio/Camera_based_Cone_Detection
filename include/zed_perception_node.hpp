@@ -23,10 +23,12 @@ private:
     void imageCallback(const sensor_msgs::msg::Image::SharedPtr msg);
     void cameraInfoCallback(const sensor_msgs::msg::CameraInfo::SharedPtr msg);
     void loadParametersToConfig();
+    rcl_interfaces::msg::SetParametersResult onParameterChange(const std::vector<rclcpp::Parameter>& parameters);
 
     // ROS 2 Communication
     rclcpp::Subscription<sensor_msgs::msg::Image>::SharedPtr image_sub_;
     rclcpp::Subscription<sensor_msgs::msg::CameraInfo>::SharedPtr info_sub_;
+    rclcpp::Node::OnSetParametersCallbackHandle::SharedPtr parameter_callback_handle_;
     
     // Core Components
     camera_perception::CameraPipelineConfig config_;

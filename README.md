@@ -60,21 +60,23 @@ source install/setup.zsh
 ```
 
 ### Step 3: Launch Node
-Launch the camera perception component node:
+Launch the camera perception component node (adaptive postprocessing is active by default):
 ```bash
-ros2 launch camera_perception test_detection_launch.py \
+ros2 launch camera_perception camera_perception_launch.py \
     use_cuda_kernels:=true \
+    adaptive_postprocess:=true \
+    adaptive_threshold:=5 \
     publish_debug:=true
 ```
 
 ### Step 4: Run Latency Benchmarks
-Compare custom CUDA kernels against CPU-only baseline:
+Compare custom CUDA kernels (with/without adaptation) against CPU-only baseline:
 ```bash
-# 1. Run with CUDA Kernels enabled
-ros2 launch camera_perception test_detection_launch.py export_stats:=true use_cuda_kernels:=true
+# 1. Run with CUDA Kernels and Adaptive Postprocessing enabled (default)
+ros2 launch camera_perception camera_perception_launch.py export_stats:=true use_cuda_kernels:=true adaptive_postprocess:=true
 
 # 2. Run with CPU baseline (downloads raw prototypes and does CPU postprocessing)
-ros2 launch camera_perception test_detection_launch.py export_stats:=true use_cuda_kernels:=false
+ros2 launch camera_perception camera_perception_launch.py export_stats:=true use_cuda_kernels:=false
 
 # 3. Plot performance comparison
 python3 scripts/analyze_performance.py

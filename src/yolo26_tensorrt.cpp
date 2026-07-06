@@ -255,6 +255,171 @@ std::vector<DetectedCone> Yolo26nSeg::infer(const cv::Mat &bgr_image) {
   return detections;
 }
 
+std::vector<DetectedCone> Yolo26nSeg::detect_and_segment(
+    const cv::Mat& bgr_image,
+    uint8_t* d_mask_canvas,
+    std::vector<uint8_t>& mask_data_out,
+    const camera_perception::CameraPipelineConfig& config) {
+
+    std::vector<DetectedCone> detections;
+    if (bgr_image.empty()) return detections;
+
+    // Update config thresholds
+    conf_threshold_ = config.conf_threshold;
+    nms_threshold_ = config.nms_threshold;
+
+    // 1. Bilinear Preprocessing (Resizing + Normalization)
+    if (config.use_cuda_kernels) {
+        cudaEventRecord(start_pre_, stream_);
+        size_t src_size = bgr_image.total() * bgr_image.elemSize();
+        cudaMemcpyAsync(d_src_image_, bgr_image.data, src_size, cudaMemcpyHostToDevice, stream_);
+        launch_preprocess((uint8_t*)d_src_image_, buffers_[0], bgr_image.cols, bgr_image.rows, input_dims_.d[3], input_dims_.d[2], bgr_image.channels(), is_fp16_, stream_);
+        cudaEventRecord(stop_pre_, stream_);
+    } else {
+        auto t_start_pre = std::chrono::high_resolution_clock::now();
+        preprocess_cpu(bgr_image);
+        auto t_end_pre = std::chrono::high_resolution_clock::now();
+        preprocess_ms_ = std::chrono::duration<double, std::milli>(t_end_pre - t_start_pre).count();
+    }
+
+    // 2. TensorRT Inference Execution
+    cudaEventRecord(start_infer_, stream_);
+    context_->setTensorAddress(input_name_.c_str(), buffers_[0]);
+    context_->setTensorAddress(output0_name_.c_str(), buffers_[1]);
+    context_->setTensorAddress(output1_name_.c_str(), buffers_[2]);
+    context_->enqueueV3(stream_);
+    cudaEventRecord(stop_infer_, stream_);
+
+    // 3. Download output0 (detections) asynchronously to check count
+    cudaMemcpyAsync(host_output0_raw_.data(), buffers_[1], host_output0_raw_.size(), cudaMemcpyDeviceToHost, stream_);
+    
+    // We must synchronize here to process the detections and know the count
+    cudaStreamSynchronize(stream_);
+
+    // Update preprocess & inference times
+    float pre_time = 0.0f;
+    float infer_time = 0.0f;
+    if (events_created_) {
+        if (config.use_cuda_kernels) {
+            cudaEventElapsedTime(&pre_time, start_pre_, stop_pre_);
+            preprocess_ms_ = pre_time;
+        }
+        cudaEventElapsedTime(&infer_time, start_infer_, stop_infer_);
+        inference_ms_ = infer_time;
+    }
+
+    // 4. Parse bounding boxes on CPU to get the active detections
+    auto start_post_clock = std::chrono::high_resolution_clock::now();
+    detections = postprocess(host_output0_raw_.data(), nullptr, bgr_image.size());
+
+    // 5. Select Postprocessing strategy
+    bool run_on_gpu = config.use_cuda_kernels;
+    if (config.adaptive_postprocess) {
+        run_on_gpu = (detections.size() >= (size_t)config.adaptive_threshold) && config.use_cuda_kernels;
+    }
+
+    if (run_on_gpu) {
+        cudaEventRecord(start_post_, stream_);
+        // Prototype Reformatting (CHW to HWC for cache locality)
+        launch_reformat_prototypes(buffers_[2], d_proto_reformatted_, 160, 160, 32, is_fp16_, stream_);
+        
+        // Semantic Mask Generation via GPU Kernel
+        launch_postprocess_mask(buffers_[1], d_proto_reformatted_, d_mask_canvas, bgr_image.cols, bgr_image.rows, conf_threshold_, is_fp16_, stream_);
+        cudaEventRecord(stop_post_, stream_);
+
+        // Queue download of mask and synchronize CUDA stream
+        mask_data_out.resize(bgr_image.total());
+        cudaMemcpyAsync(mask_data_out.data(), d_mask_canvas, mask_data_out.size(), cudaMemcpyDeviceToHost, stream_);
+        
+        cudaStreamSynchronize(stream_);
+
+        float post_time = 0.0f;
+        if (events_created_) {
+            cudaEventElapsedTime(&post_time, start_post_, stop_post_);
+        }
+        auto end_post_clock = std::chrono::high_resolution_clock::now();
+        double extra_post_ms = std::chrono::duration<double, std::milli>(end_post_clock - start_post_clock).count();
+        postprocess_ms_ = post_time + extra_post_ms;
+    } else {
+        // CPU POST-PROCESS MODE
+        // We download output1 (mask prototypes) to CPU.
+        cudaMemcpyAsync(host_output1_raw_.data(), buffers_[2], host_output1_raw_.size(), cudaMemcpyDeviceToHost, stream_);
+        cudaStreamSynchronize(stream_);
+
+        // Run CPU postprocess directly writing into mask_data_out
+        mask_data_out.assign(bgr_image.total(), 0);
+        postprocess_mask_cpu_direct(bgr_image, mask_data_out.data());
+
+        auto end_post_clock = std::chrono::high_resolution_clock::now();
+        postprocess_ms_ = std::chrono::duration<double, std::milli>(end_post_clock - start_post_clock).count();
+    }
+
+    return detections;
+}
+
+void Yolo26nSeg::postprocess_mask_cpu_direct(const cv::Mat& bgr_image, uint8_t* mask_data_out) {
+  int num_dets = 128; // Matching MAX_DETECTIONS_SHARED
+  int proto_h = 160, proto_w = 160;
+
+  for (int i = 0; i < num_dets; ++i) {
+    float score, x0, y0, x1, y1;
+    int class_id;
+    float coeffs[32];
+
+    if (is_fp16_) {
+      half* row = (half*)host_output0_raw_.data() + (i * 38);
+      score = (float)row[4];
+      if (score < conf_threshold_) continue;
+      x0 = (float)row[0] * bgr_image.cols / 640.0f;
+      y0 = (float)row[1] * bgr_image.rows / 640.0f;
+      x1 = (float)row[2] * bgr_image.cols / 640.0f;
+      y1 = (float)row[3] * bgr_image.rows / 640.0f;
+      class_id = (int)row[5];
+      for (int c = 0; c < 32; ++c) coeffs[c] = (float)row[6 + c];
+    } else {
+      float* row = (float*)host_output0_raw_.data() + (i * 38);
+      score = row[4];
+      if (score < conf_threshold_) continue;
+      x0 = row[0] * bgr_image.cols / 640.0f;
+      y0 = row[1] * bgr_image.rows / 640.0f;
+      x1 = row[2] * bgr_image.cols / 640.0f;
+      y1 = row[3] * bgr_image.rows / 640.0f;
+      class_id = (int)row[5];
+      for (int c = 0; c < 32; ++c) coeffs[c] = row[6 + c];
+    }
+
+    // Process mask for this detection
+    int y_start = std::max(0, (int)y0);
+    int y_end = std::min(bgr_image.rows, (int)y1);
+    int x_start = std::max(0, (int)x0);
+    int x_end = std::min(bgr_image.cols, (int)x1);
+
+    for (int y = y_start; y < y_end; ++y) {
+      int py = y * proto_h / bgr_image.rows;
+      int py_offset = py * proto_w;
+      for (int x = x_start; x < x_end; ++x) {
+        int px = x * proto_w / bgr_image.cols;
+        float sum = 0.0f;
+        if (is_fp16_) {
+          half* proto_ptr = (half*)host_output1_raw_.data();
+          for (int c = 0; c < 32; ++c) {
+            sum += coeffs[c] * (float)proto_ptr[c * 25600 + py_offset + px];
+          }
+        } else {
+          float* proto_ptr = (float*)host_output1_raw_.data();
+          for (int c = 0; c < 32; ++c) {
+            sum += coeffs[c] * proto_ptr[c * 25600 + py_offset + px];
+          }
+        }
+        if (sigmoid(sum) > 0.5f) {
+            mask_data_out[y * bgr_image.cols + x] = class_id + 1;
+        }
+      }
+    }
+  }
+}
+
+
 std::vector<DetectedCone> Yolo26nSeg::postprocess(void* outA, void*, const cv::Size &original_size) {
   std::vector<DetectedCone> detections;
   const int num_detections = 300;

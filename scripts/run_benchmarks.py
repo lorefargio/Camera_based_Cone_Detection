@@ -20,7 +20,7 @@ def run_ros2_node_test(bag_path, is_pytorch, engine_path, use_cuda, dest_csv):
     else:
         # Start the ROS 2 C++ TensorRT node
         launch_cmd = [
-            "ros2", "launch", "camera_perception", "test_detection_launch.py",
+            "ros2", "launch", "camera_perception", "camera_perception_launch.py",
             f"engine_path:={engine_path}",
             f"use_cuda_kernels:={str(use_cuda).lower()}",
             "export_stats:=true",

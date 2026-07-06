@@ -13,8 +13,14 @@ ZedPerceptionNode::ZedPerceptionNode(const rclcpp::NodeOptions& options)
     this->declare_parameter("publish_debug", false);
     this->declare_parameter("export_stats", false);
     this->declare_parameter("use_cuda_kernels", true);
+    this->declare_parameter("adaptive_postprocess", true);
+    this->declare_parameter("adaptive_threshold", 5);
 
     loadParametersToConfig();
+
+    // Register parameter event callback for dynamic reconfigure
+    parameter_callback_handle_ = this->add_on_set_parameters_callback(
+        std::bind(&ZedPerceptionNode::onParameterChange, this, std::placeholders::_1));
 
     // 2. Instantiate pipeline and visualizer active object
     pipeline_ = std::make_unique<camera_perception::CameraPerceptionPipeline>();
@@ -58,6 +64,35 @@ void ZedPerceptionNode::loadParametersToConfig() {
     config_.publish_debug = this->get_parameter("publish_debug").as_bool();
     config_.export_stats = this->get_parameter("export_stats").as_bool();
     config_.use_cuda_kernels = this->get_parameter("use_cuda_kernels").as_bool();
+    config_.adaptive_postprocess = this->get_parameter("adaptive_postprocess").as_bool();
+    config_.adaptive_threshold = this->get_parameter("adaptive_threshold").as_int();
+}
+
+rcl_interfaces::msg::SetParametersResult ZedPerceptionNode::onParameterChange(
+    const std::vector<rclcpp::Parameter>& parameters) {
+    rcl_interfaces::msg::SetParametersResult result;
+    result.successful = true;
+    result.reason = "success";
+
+    for (const auto& param : parameters) {
+        if (param.get_name() == "use_cuda_kernels") {
+            config_.use_cuda_kernels = param.as_bool();
+            RCLCPP_INFO(this->get_logger(), "Parameter 'use_cuda_kernels' updated dynamically to: %s", config_.use_cuda_kernels ? "true" : "false");
+        } else if (param.get_name() == "adaptive_postprocess") {
+            config_.adaptive_postprocess = param.as_bool();
+            RCLCPP_INFO(this->get_logger(), "Parameter 'adaptive_postprocess' updated dynamically to: %s", config_.adaptive_postprocess ? "true" : "false");
+        } else if (param.get_name() == "adaptive_threshold") {
+            config_.adaptive_threshold = param.as_int();
+            RCLCPP_INFO(this->get_logger(), "Parameter 'adaptive_threshold' updated dynamically to: %d", config_.adaptive_threshold);
+        } else if (param.get_name() == "conf_threshold") {
+            config_.conf_threshold = param.as_double();
+            RCLCPP_INFO(this->get_logger(), "Parameter 'conf_threshold' updated dynamically to: %.2f", config_.conf_threshold);
+        } else if (param.get_name() == "nms_threshold") {
+            config_.nms_threshold = param.as_double();
+            RCLCPP_INFO(this->get_logger(), "Parameter 'nms_threshold' updated dynamically to: %.2f", config_.nms_threshold);
+        }
+    }
+    return result;
 }
 
 void ZedPerceptionNode::cameraInfoCallback(const sensor_msgs::msg::CameraInfo::SharedPtr msg) {

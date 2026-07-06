@@ -8,6 +8,7 @@
 #include <cuda_runtime_api.h>
 #include <cuda_fp16.h>
 #include "detected_cone.hpp"
+#include "camera_pipeline_config.hpp"
 
 // Forward declarations for CUDA kernels
 extern "C" void launch_preprocess(const uint8_t* src, void* dst, int src_w, int src_h, int dst_w, int dst_h, int channels, bool is_fp16, cudaStream_t stream);
@@ -50,6 +51,20 @@ public:
     void infer_to_canvas(const cv::Mat& bgr_image, uint8_t* d_mask_canvas);
 
     /**
+     * @brief Performs the complete pipeline execution with dynamic adaptive postprocessing selection.
+     * @param bgr_image Input BGR image.
+     * @param d_mask_canvas Device pointer to the output mono8 mask canvas.
+     * @param mask_data_out Host buffer to receive the final mask.
+     * @param config The current pipeline configuration.
+     * @return std::vector<DetectedCone> List of detected cones.
+     */
+    std::vector<DetectedCone> detect_and_segment(
+        const cv::Mat& bgr_image,
+        uint8_t* d_mask_canvas,
+        std::vector<uint8_t>& mask_data_out,
+        const camera_perception::CameraPipelineConfig& config);
+
+    /**
      * @brief Gets the CUDA stream used by the engine for external synchronization.
      * @return cudaStream_t The internal CUDA stream.
      */
@@ -83,6 +98,13 @@ private:
      * @param d_mask_canvas Device pointer to upload the resulting mask.
      */
     void postprocess_mask_cpu(const cv::Mat& bgr_image, uint8_t* d_mask_canvas);
+
+    /**
+     * @brief Standard CPU post-processing for mask generation writing directly to host buffer.
+     * @param bgr_image Input image for size reference.
+     * @param mask_data_out Host pointer to the output mask.
+     */
+    void postprocess_mask_cpu_direct(const cv::Mat& bgr_image, uint8_t* mask_data_out);
 
     /**
      * @brief CPU side post-processing to parse raw TensorRT output into DetectedCone objects.

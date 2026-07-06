@@ -15,6 +15,8 @@ struct CameraPipelineConfig {
     bool publish_debug = false;
     bool export_stats = false;
     bool use_cuda_kernels = true;
+    bool adaptive_postprocess = true;
+    int adaptive_threshold = 5;
 };
 
 } // namespace camera_perception

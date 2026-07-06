@@ -1,7 +1,7 @@
 import os
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, ExecuteProcess
+from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription
 from launch.substitutions import LaunchConfiguration
 from launch.conditions import IfCondition, UnlessCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
@@ -17,6 +17,8 @@ def generate_launch_description():
     publish_debug = LaunchConfiguration('publish_debug')
     export_stats = LaunchConfiguration('export_stats')
     use_cuda_kernels = LaunchConfiguration('use_cuda_kernels')
+    adaptive_postprocess = LaunchConfiguration('adaptive_postprocess')
+    adaptive_threshold = LaunchConfiguration('adaptive_threshold')
     
     # 1. ZED Wrapper Launch
     zed_launch = IncludeLaunchDescription(
@@ -29,8 +31,7 @@ def generate_launch_description():
         condition=IfCondition(use_zed) and UnlessCondition(use_bag)
     )
 
-
-    # 3. Perception Node
+    # 2. Perception Node
     perception_node = Node(
         package='camera_perception',
         executable='perception_node',
@@ -43,6 +44,8 @@ def generate_launch_description():
             'publish_debug': publish_debug,
             'export_stats': export_stats,
             'use_cuda_kernels': use_cuda_kernels,
+            'adaptive_postprocess': adaptive_postprocess,
+            'adaptive_threshold': adaptive_threshold,
         }],
         remappings=[
             ('/zed/zed_node/rgb/color/rect/image', '/zed/zed_node/rgb/color/rect/image'),
@@ -69,6 +72,12 @@ def generate_launch_description():
         
         DeclareLaunchArgument('use_cuda_kernels', default_value='true', 
                               description='Abilita l\'uso dei custom CUDA kernels (src/cuda_kernels.cu) per preprocessing e postprocessing'),
+
+        DeclareLaunchArgument('adaptive_postprocess', default_value='true',
+                              description='Seleziona automaticamente e dinamicamente a runtime se usare CPU o GPU per il postprocess in base al numero di detection'),
+
+        DeclareLaunchArgument('adaptive_threshold', default_value='15',
+                              description='Soglia del numero di detection sotto la quale utilizzare il postprocess su CPU'),
 
         zed_launch,
         perception_node,
