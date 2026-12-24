@@ -1,95 +1,77 @@
+#!/usr/bin/env python3
+"""Runs the same bag through every configuration of the camera node and compares the times.
+
+    python3 run_benchmarks.py <bag> <engine> [--pt best_yolo26.pt] [--output results]
+
+  trt_cpu       TensorRT inference, pre- and post-processing on the CPU
+  trt_cuda      TensorRT inference, CUDA kernels for every image
+  trt_adaptive  like trt_cuda, but masks on the CPU when there are few detections
+  pytorch       PyTorch model with the same input, thresholds and output masks (with --pt)
+"""
+import argparse
 import os
+import signal
+import subprocess
 import sys
 import time
-import subprocess
-import shutil
 
-def run_ros2_node_test(bag_path, is_pytorch, engine_path, use_cuda, dest_csv):
-    mode_name = "PyTorch (.pt)" if is_pytorch else f"TRT Engine (use_cuda={use_cuda})"
-    print(f"\n" + "="*70)
-    print(f">>> STARTING BENCHMARK: {mode_name}")
-    print("="*70)
-    
-    if is_pytorch:
-        # Start the ROS 2 Python PyTorch node
-        launch_cmd = [
-            "python3", "scripts/pytorch_perception_node.py",
-            engine_path,  # Passed pt path as engine_path parameter here
-            dest_csv
-        ]
-    else:
-        # Start the ROS 2 C++ TensorRT node
-        launch_cmd = [
-            "ros2", "launch", "camera_perception", "camera_perception_launch.py",
-            f"engine_path:={engine_path}",
-            f"use_cuda_kernels:={str(use_cuda).lower()}",
-            "export_stats:=true",
-            "publish_debug:=false"
-        ]
-    
-    print(f"Launching node: {' '.join(launch_cmd)}")
-    node_proc = subprocess.Popen(launch_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    
-    # Wait for the node to initialize/warm up
-    time.sleep(6.0 if is_pytorch else 5.0)
-    
-    # Start the ROS bag playback (blocks until complete)
-    bag_cmd = ["ros2", "bag", "play", bag_path, "--rate", "1.0"]
-    print(f"Playing ROS bag: {' '.join(bag_cmd)}")
-    try:
-        subprocess.run(bag_cmd, check=True)
-    except KeyboardInterrupt:
-        print("\nBenchmark interrupted by user.")
-    
-    # Clean up processes
-    print("Stopping nodes...")
-    node_proc.terminate()
-    node_proc.wait()
-    
-    if not is_pytorch:
-        # For C++ node, move the output CSV to its destination
-        src_csv = "camera_stats.csv"
-        if os.path.exists(src_csv):
-            shutil.move(src_csv, dest_csv)
-            print(f"Saved C++ stats to: {dest_csv}")
-        else:
-            print(f"Error: {src_csv} was not generated. Did the node fail?")
-    else:
-        print(f"Saved PyTorch stats to: {dest_csv}")
+SCRIPTS = os.path.dirname(os.path.abspath(__file__))
+
+
+def run(name, command, bag, output, startup):
+    print(f'\n=== {name}\n{" ".join(command)}')
+    with open(os.path.join(output, name + '.log'), 'w', encoding='utf-8') as log:
+        # Own process group: ros2 launch must receive SIGINT together with its nodes, otherwise they keep running
+        node = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+        try:
+            time.sleep(startup)
+            if node.poll() is not None:
+                print(f'The node stopped: see {log.name}')
+                return
+            subprocess.run(['ros2', 'bag', 'play', bag], check=True)
+        finally:
+            if node.poll() is None:
+                os.killpg(node.pid, signal.SIGINT)
+                try:
+                    node.wait(timeout=15)
+                except subprocess.TimeoutExpired:
+                    os.killpg(node.pid, signal.SIGKILL)
+                    node.wait()
+
 
 def main():
-    if len(sys.argv) < 4:
-        print("Usage: python3 run_benchmarks.py <bag_path> <engine_path> <pt_model_path>")
-        sys.exit(1)
-        
-    bag_path = os.path.abspath(sys.argv[1])
-    engine_path = os.path.abspath(sys.argv[2])
-    pt_path = os.path.abspath(sys.argv[3])
-    
-    # Check running directory
-    script_dir = os.path.dirname(os.path.abspath(__file__))
-    workspace_dir = os.path.dirname(script_dir)
-    os.chdir(workspace_dir)
-    print(f"Running benchmarks inside workspace: {workspace_dir}")
-        
-    # Run Test 1: TRT without CUDA
-    run_ros2_node_test(bag_path, is_pytorch=False, engine_path=engine_path, use_cuda=False, dest_csv="camera_stats_trt_nocuda.csv")
-    
-    # Run Test 2: TRT with CUDA
-    run_ros2_node_test(bag_path, is_pytorch=False, engine_path=engine_path, use_cuda=True, dest_csv="camera_stats_trt_cuda.csv")
-    
-    # Run Test 3: PyTorch Model via ROS 2 Python Node
-    if os.path.exists(pt_path):
-        run_ros2_node_test(bag_path, is_pytorch=True, engine_path=pt_path, use_cuda=False, dest_csv="pytorch_stats.csv")
-    else:
-        print(f"PyTorch model not found at {pt_path}. Skipping PyTorch benchmark.")
-        
-    # Run comparison and plotting
-    print("\n" + "="*70)
-    print(">>> COMPILING RESULTS")
-    print("="*70)
-    compare_cmd = ["python3", "scripts/compare_performance.py", "pytorch_stats.csv", "camera_stats_trt_nocuda.csv", "camera_stats_trt_cuda.csv"]
-    subprocess.run(compare_cmd)
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('bag')
+    parser.add_argument('engine')
+    parser.add_argument('--pt', help='PyTorch model')
+    parser.add_argument('--conf', type=float, default=0.6)
+    parser.add_argument('--output', default='benchmark_results')
+    parser.add_argument('--startup', type=float, default=10.0, help='time to load the model (s)')
+    args = parser.parse_args()
+    os.makedirs(args.output, exist_ok=True)
 
-if __name__ == "__main__":
+    configurations = {}
+    for name, cuda, adaptive in (('trt_cpu', False, False), ('trt_cuda', True, False), ('trt_adaptive', True, True)):
+        configurations[name] = ['ros2', 'launch', 'camera_perception', 'camera_perception_launch.py',
+                                f'engine_path:={os.path.abspath(args.engine)}', f'conf_threshold:={args.conf}',
+                                f'use_cuda_kernels:={str(cuda).lower()}', f'adaptive_postprocess:={str(adaptive).lower()}']
+    if args.pt:
+        configurations['pytorch'] = [sys.executable, os.path.join(SCRIPTS, 'pytorch_mask_node.py'), '--ros-args',
+                                     '-p', f'model_path:={os.path.abspath(args.pt)}', '-p', f'conf_threshold:={args.conf}']
+
+    files = []
+    for name, command in configurations.items():
+        path = os.path.abspath(os.path.join(args.output, name + '.csv'))
+        if os.path.exists(path):
+            os.remove(path)  # never compare the results of a previous run
+        command += ['-p', f'output_csv:={path}'] if name == 'pytorch' else [f'stats_path:={path}']
+        run(name, command, args.bag, args.output, args.startup)
+        if os.path.exists(path):
+            files.append(f'{name}={path}')
+    if not files:
+        sys.exit('No results.')
+    subprocess.run([sys.executable, os.path.join(SCRIPTS, 'compare_performance.py'), '--output', args.output, *files], check=True)
+
+
+if __name__ == '__main__':
     main()

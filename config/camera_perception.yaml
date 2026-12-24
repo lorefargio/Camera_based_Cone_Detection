@@ -1,0 +1,10 @@
+# Default parameters of the camera node. Every key is also a launch argument, e.g. conf_threshold:=0.5
+/**:
+  ros__parameters:
+    engine_path: models/yolo26_fp16.engine   # relative to the current folder or to the share folder of the package
+    image_topic: /zed/zed_node/rgb/color/rect/image
+    conf_threshold: 0.6
+    use_cuda_kernels: true        # false: pre- and post-processing on the CPU
+    adaptive_postprocess: true    # draw the masks on the CPU when there are few detections
+    adaptive_threshold: 15        # detections from which the GPU is used
+    stats_path: ""                # CSV with the times of every image

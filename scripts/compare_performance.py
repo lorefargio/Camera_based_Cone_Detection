@@ -1,88 +1,72 @@
+#!/usr/bin/env python3
+"""Compares the CSV files written by the camera nodes.
+
+    python3 compare_performance.py [--output folder] trt_cuda=a.csv trt_adaptive=b.csv
+"""
+import argparse
 import os
-import sys
-import pandas as pd
-import numpy as np
+
+import matplotlib
+matplotlib.use('Agg')
 import matplotlib.pyplot as plt
+import pandas as pd
 
-def analyze_and_compare(pt_csv, trt_nocuda_csv, trt_cuda_csv):
-    files = {
-        'PyTorch (.pt)': pt_csv,
-        'TensorRT (no CUDA kernels)': trt_nocuda_csv,
-        'TensorRT (with CUDA kernels)': trt_cuda_csv
-    }
+STAGES = {'preprocess_ms': 'Pre', 'inference_ms': 'Inference', 'postprocess_ms': 'Post'}
 
-    results = []
 
-    for name, filepath in files.items():
-        if not os.path.exists(filepath):
-            print(f"Warning: {filepath} not found. Skipping {name} in comparison.")
-            continue
-            
-        df = pd.read_csv(filepath)
-        df['latency_ms'] = pd.to_numeric(df['latency_ms'], errors='coerce')
-        df = df.dropna(subset=['latency_ms'])
-        
-        if df.empty:
-            print(f"Warning: {filepath} contains no valid latency data.")
-            continue
-            
-        avg_latency = df['latency_ms'].mean()
-        p95_latency = np.percentile(df['latency_ms'], 95)
-        p99_latency = np.percentile(df['latency_ms'], 99)
-        std_latency = df['latency_ms'].std()
-        avg_fps = df['hz'].mean() if 'hz' in df.columns else (1000.0 / avg_latency if avg_latency > 0 else 0)
-        
-        # Calculate split timings if available
-        avg_pre = df['preprocess_ms'].mean() if 'preprocess_ms' in df.columns else np.nan
-        avg_infer = df['inference_ms'].mean() if 'inference_ms' in df.columns else np.nan
-        avg_post = df['postprocess_ms'].mean() if 'postprocess_ms' in df.columns else np.nan
-        
-        results.append({
-            'Configuration': name,
-            'Avg Latency (ms)': f"{avg_latency:.2f}",
-            'P95 (ms)': f"{p95_latency:.2f}",
-            'P99 (ms)': f"{p99_latency:.2f}",
-            'Preprocess (ms)': f"{avg_pre:.2f}" if not np.isnan(avg_pre) else "N/A",
-            'Inference (ms)': f"{avg_infer:.2f}" if not np.isnan(avg_infer) else "N/A",
-            'Postprocess (ms)': f"{avg_post:.2f}" if not np.isnan(avg_post) else "N/A",
-            'Jitter/Std Dev (ms)': f"{std_latency:.2f}",
-            'Avg FPS (Hz)': f"{avg_fps:.1f}"
-        })
+def summarize(name, data):
+    latency = data['latency_ms']
+    row = {'Configuration': name, 'Images': len(data), 'Mean (ms)': latency.mean(), 'P50 (ms)': latency.median(),
+           'P95 (ms)': latency.quantile(0.95), 'P99 (ms)': latency.quantile(0.99), 'Std (ms)': latency.std()}
+    row.update({f'{label} (ms)': data[column].mean() for column, label in STAGES.items()})
+    # From the mean latency: the mean of 1/latency overestimates the rate
+    row['Max rate (Hz)'] = 1000.0 / latency.mean()
+    return row
 
-    if not results:
-        print("Error: No stats files found for comparison.")
-        return
 
-    df_res = pd.DataFrame(results)
-    print("\n" + "="*70)
-    print("                      BENCHMARK COMPARISON RESULTS")
-    print("="*70)
-    print(df_res.to_string(index=False))
-    print("="*70)
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('files', nargs='+', metavar='name=file.csv')
+    parser.add_argument('--output', default='.')
+    parser.add_argument('--skip', type=int, default=10, help='images to ignore at the beginning')
+    args = parser.parse_args()
 
-    # Save to markdown file
-    df_res.to_markdown("benchmark_report.md", index=False)
-    print("Markdown report saved to benchmark_report.md")
+    runs = {}
+    for item in args.files:
+        name, path = item.split('=', 1)
+        data = pd.read_csv(path).iloc[args.skip:]
+        if data.empty:
+            print(f'{name}: no data in {path}')
+        else:
+            runs[name] = data
+    if not runs:
+        raise SystemExit('Nothing to compare.')
 
-    # Plot comparisons
-    plt.figure(figsize=(12, 6))
-    
-    for name, filepath in files.items():
-        if os.path.exists(filepath):
-            df = pd.read_csv(filepath)
-            plt.plot(df['latency_ms'], label=name, alpha=0.8, linewidth=2)
+    table = pd.DataFrame([summarize(name, data) for name, data in runs.items()])
+    text = table.to_string(index=False, float_format='%.2f')
+    print(text)
+    counts = {len(data) for data in runs.values()}
+    if len(counts) > 1:
+        print('Note: the configurations processed a different number of images: the slower ones skipped some.')
+    with open(os.path.join(args.output, 'benchmark_report.txt'), 'w', encoding='utf-8') as f:
+        f.write(text + '\n')
 
-    plt.title('Latency Comparison: PyTorch vs TensorRT vs TensorRT+CUDA', fontsize=14, fontweight='bold')
-    plt.xlabel('Frame Number', fontsize=12)
-    plt.ylabel('Latency (ms)', fontsize=12)
-    plt.grid(True, linestyle='--', alpha=0.6)
-    plt.legend(fontsize=11)
-    
-    plt.savefig('benchmark_comparison.png', dpi=300, bbox_inches='tight')
-    print("Comparison chart saved to benchmark_comparison.png")
+    fig, (over_time, stages) = plt.subplots(1, 2, figsize=(13, 5))
+    for name, data in runs.items():
+        over_time.plot((data['timestamp'] - data['timestamp'].iloc[0]) * 1e-9, data['latency_ms'], label=name, linewidth=1)
+    over_time.set(xlabel='Time (s)', ylabel='Latency (ms)', ylim=(0, None))
+    over_time.legend()
+    left = pd.Series(0.0, index=table.index)
+    for label in STAGES.values():
+        stages.barh(table['Configuration'], table[f'{label} (ms)'], left=left, label=label)
+        left += table[f'{label} (ms)']
+    stages.set(xlabel='Mean time (ms)')
+    stages.legend()
+    fig.tight_layout()
+    path = os.path.join(args.output, 'benchmark_comparison.png')
+    fig.savefig(path, dpi=150)
+    print(f'Plot: {path}')
 
-if __name__ == "__main__":
-    pt = 'pytorch_stats.csv' if len(sys.argv) < 2 else sys.argv[1]
-    trt_nocuda = 'camera_stats_trt_nocuda.csv' if len(sys.argv) < 3 else sys.argv[2]
-    trt_cuda = 'camera_stats_trt_cuda.csv' if len(sys.argv) < 4 else sys.argv[3]
-    analyze_and_compare(pt, trt_nocuda, trt_cuda)
+
+if __name__ == '__main__':
+    main()

@@ -19,7 +19,6 @@ import numpy as np
 import rclpy
 from cv_bridge import CvBridge
 from rclpy.node import Node
-from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import Image
 
 
@@ -104,13 +103,15 @@ class PyTorchMaskNode(Node):
 
         self.semantic_pub = self.create_publisher(Image, '/perception/camera_mask_canvas', 10)
         self.instance_pub = self.create_publisher(Image, '/perception/camera_instance_mask', 10)
-        self.create_subscription(Image, image_topic, self.on_image, qos_profile_sensor_data)
+        self.create_subscription(Image, image_topic, self.on_image, 1)
         self.get_logger().info(f'Ready, waiting for images on {image_topic}')
 
     def on_image(self, msg):
         start = time.perf_counter()
         semantic, instance, count = self.generator(self.bridge.imgmsg_to_cv2(msg, 'bgr8'))
         latency = (time.perf_counter() - start) * 1e3
+        if not rclpy.ok():
+            return  # Ctrl+C during the inference
         # The instance mask goes first: the fusion runs when the semantic one arrives
         for publisher, mask in ((self.instance_pub, instance), (self.semantic_pub, semantic)):
             out = self.bridge.cv2_to_imgmsg(mask, 'mono8')

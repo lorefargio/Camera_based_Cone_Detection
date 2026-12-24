@@ -1,156 +1,97 @@
 #include "zed_perception_node.hpp"
+
+#include <ament_index_cpp/get_package_share_directory.hpp>
 #include <cv_bridge/cv_bridge.h>
-#include <sensor_msgs/image_encodings.hpp>
 #include <rclcpp_components/register_node_macro.hpp>
+#include <sensor_msgs/image_encodings.hpp>
 
-ZedPerceptionNode::ZedPerceptionNode(const rclcpp::NodeOptions& options)
-    : Node("zed_perception_node", options) {
-    
-    // 1. Declare parameters
-    this->declare_parameter("engine_path", "models/yolo26n-seg.engine");
-    this->declare_parameter("conf_threshold", 0.5);
-    this->declare_parameter("nms_threshold", 0.45);
-    this->declare_parameter("publish_debug", false);
-    this->declare_parameter("export_stats", false);
-    this->declare_parameter("use_cuda_kernels", true);
-    this->declare_parameter("adaptive_postprocess", true);
-    this->declare_parameter("adaptive_threshold", 5);
+#include <chrono>
+#include <filesystem>
 
-    loadParametersToConfig();
+ZedPerceptionNode::ZedPerceptionNode(const rclcpp::NodeOptions& options) : Node("zed_perception_node", options) {
+    // Described in config/camera_perception.yaml
+    const std::string engine_path = declare_parameter("engine_path", "models/yolo26_fp16.engine");
+    const std::string image_topic = declare_parameter("image_topic", "/zed/zed_node/rgb/color/rect/image");
+    const std::string stats_path = declare_parameter("stats_path", "");
+    options_.conf_threshold = static_cast<float>(declare_parameter("conf_threshold", 0.6));
+    options_.use_cuda_kernels = declare_parameter("use_cuda_kernels", true);
+    options_.adaptive_postprocess = declare_parameter("adaptive_postprocess", true);
+    options_.adaptive_threshold = static_cast<int>(declare_parameter("adaptive_threshold", 15));
+    parameter_handle_ = add_on_set_parameters_callback([this](const auto& parameters) { return onParameters(parameters); });
 
-    // Register parameter event callback for dynamic reconfigure
-    parameter_callback_handle_ = this->add_on_set_parameters_callback(
-        std::bind(&ZedPerceptionNode::onParameterChange, this, std::placeholders::_1));
+    yolo_ = std::make_unique<camera_perception::Yolo26nSeg>(findEngine(engine_path));
+    // The first inferences allocate memory and are slow: do them before the first image arrives
+    camera_perception::Masks masks;
+    for (int i = 0; i < 5; ++i) yolo_->run(cv::Mat::zeros(540, 960, CV_8UC3), options_, masks);
 
-    // 2. Instantiate pipeline and visualizer active object
-    pipeline_ = std::make_unique<camera_perception::CameraPerceptionPipeline>();
-    pipeline_->initialize(config_);
-
-    viz_bridge_ = std::make_unique<camera_perception::CameraVisualizationBridge>(this);
-
-    RCLCPP_INFO(this->get_logger(), "--------------------------------------------------");
-    RCLCPP_INFO(this->get_logger(), " CAMERA PERCEPTION NODE INITIALIZED (DECOUPLED)");
-    RCLCPP_INFO(this->get_logger(), " - Mode: High-Performance Mask Provider");
-    RCLCPP_INFO(this->get_logger(), " - Custom CUDA Kernels: %s", config_.use_cuda_kernels ? "ENABLED" : "DISABLED (CPU Baseline)");
-    RCLCPP_INFO(this->get_logger(), " - Optimization: Active Object Visualizer Bridge");
-    RCLCPP_INFO(this->get_logger(), "--------------------------------------------------");
-
-    if (config_.export_stats) {
-        stats_file_.open("camera_stats.csv");
-        stats_file_ << "timestamp,latency_ms,hz,detections,cuda_kernels_enabled,preprocess_ms,inference_ms,postprocess_ms\n";
+    if (!stats_path.empty()) {
+        stats_.open(stats_path);
+        if (!stats_) RCLCPP_ERROR(get_logger(), "Cannot write %s", stats_path.c_str());
+        stats_ << "timestamp,latency_ms,hz,detections,masks_on_gpu,preprocess_ms,inference_ms,postprocess_ms\n";
     }
 
-    // 3. Setup subscriptions
-    image_sub_ = this->create_subscription<sensor_msgs::msg::Image>(
-        "/zed/zed_node/rgb/color/rect/image", 10, std::bind(&ZedPerceptionNode::imageCallback, this, std::placeholders::_1));
-
-    info_sub_ = this->create_subscription<sensor_msgs::msg::CameraInfo>(
-        "/zed/zed_node/rgb/color/rect/camera_info", 10, std::bind(&ZedPerceptionNode::cameraInfoCallback, this, std::placeholders::_1));
+    semantic_pub_ = create_publisher<sensor_msgs::msg::Image>("/perception/camera_mask_canvas", 10);
+    instance_pub_ = create_publisher<sensor_msgs::msg::Image>("/perception/camera_instance_mask", 10);
+    debug_ = std::make_unique<camera_perception::DebugPublisher>(this);
+    // Only the newest image matters: a queue would add latency
+    image_sub_ = create_subscription<sensor_msgs::msg::Image>(image_topic, rclcpp::QoS(1),
+        [this](sensor_msgs::msg::Image::ConstSharedPtr msg) { onImage(msg); });
+    RCLCPP_INFO(get_logger(), "Ready, waiting for images on %s", image_topic.c_str());
 }
 
-ZedPerceptionNode::~ZedPerceptionNode() {
-    if (viz_bridge_) {
-        viz_bridge_->stop();
-    }
-    if (stats_file_.is_open()) {
-        stats_file_.close();
-    }
+std::string ZedPerceptionNode::findEngine(const std::string& path) {
+    if (std::filesystem::exists(path) || std::filesystem::path(path).is_absolute()) return path;
+    return ament_index_cpp::get_package_share_directory("camera_perception") + "/" + path;
 }
 
-void ZedPerceptionNode::loadParametersToConfig() {
-    config_.engine_path = this->get_parameter("engine_path").as_string();
-    config_.conf_threshold = this->get_parameter("conf_threshold").as_double();
-    config_.nms_threshold = this->get_parameter("nms_threshold").as_double();
-    config_.publish_debug = this->get_parameter("publish_debug").as_bool();
-    config_.export_stats = this->get_parameter("export_stats").as_bool();
-    config_.use_cuda_kernels = this->get_parameter("use_cuda_kernels").as_bool();
-    config_.adaptive_postprocess = this->get_parameter("adaptive_postprocess").as_bool();
-    config_.adaptive_threshold = this->get_parameter("adaptive_threshold").as_int();
-}
-
-rcl_interfaces::msg::SetParametersResult ZedPerceptionNode::onParameterChange(
-    const std::vector<rclcpp::Parameter>& parameters) {
+rcl_interfaces::msg::SetParametersResult ZedPerceptionNode::onParameters(const std::vector<rclcpp::Parameter>& parameters) {
     rcl_interfaces::msg::SetParametersResult result;
     result.successful = true;
-    result.reason = "success";
-
-    for (const auto& param : parameters) {
-        if (param.get_name() == "use_cuda_kernels") {
-            config_.use_cuda_kernels = param.as_bool();
-            RCLCPP_INFO(this->get_logger(), "Parameter 'use_cuda_kernels' updated dynamically to: %s", config_.use_cuda_kernels ? "true" : "false");
-        } else if (param.get_name() == "adaptive_postprocess") {
-            config_.adaptive_postprocess = param.as_bool();
-            RCLCPP_INFO(this->get_logger(), "Parameter 'adaptive_postprocess' updated dynamically to: %s", config_.adaptive_postprocess ? "true" : "false");
-        } else if (param.get_name() == "adaptive_threshold") {
-            config_.adaptive_threshold = param.as_int();
-            RCLCPP_INFO(this->get_logger(), "Parameter 'adaptive_threshold' updated dynamically to: %d", config_.adaptive_threshold);
-        } else if (param.get_name() == "conf_threshold") {
-            config_.conf_threshold = param.as_double();
-            RCLCPP_INFO(this->get_logger(), "Parameter 'conf_threshold' updated dynamically to: %.2f", config_.conf_threshold);
-        } else if (param.get_name() == "nms_threshold") {
-            config_.nms_threshold = param.as_double();
-            RCLCPP_INFO(this->get_logger(), "Parameter 'nms_threshold' updated dynamically to: %.2f", config_.nms_threshold);
+    for (const auto& p : parameters) {
+        if (p.get_name() == "conf_threshold") options_.conf_threshold = static_cast<float>(p.as_double());
+        else if (p.get_name() == "use_cuda_kernels") options_.use_cuda_kernels = p.as_bool();
+        else if (p.get_name() == "adaptive_postprocess") options_.adaptive_postprocess = p.as_bool();
+        else if (p.get_name() == "adaptive_threshold") options_.adaptive_threshold = static_cast<int>(p.as_int());
+        else if (p.get_name() == "engine_path" || p.get_name() == "image_topic" || p.get_name() == "stats_path") {
+            result.successful = false;
+            result.reason = p.get_name() + " can only be set at startup";
         }
     }
     return result;
 }
 
-void ZedPerceptionNode::cameraInfoCallback(const sensor_msgs::msg::CameraInfo::SharedPtr msg) {
-    RCLCPP_INFO_ONCE(this->get_logger(), "Camera Info received!");
-    camera_info_ = *msg;
-}
-
-void ZedPerceptionNode::imageCallback(const sensor_msgs::msg::Image::SharedPtr msg) {
-    auto start_node = std::chrono::high_resolution_clock::now();
-    
-    if (camera_info_.k.empty()) {
-        RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 5000, "Waiting for camera info...");
-        return;
-    }
-
-    cv_bridge::CvImageConstPtr cv_ptr;
+void ZedPerceptionNode::onImage(const sensor_msgs::msg::Image::ConstSharedPtr& msg) {
+    const auto start = std::chrono::steady_clock::now();
+    camera_perception::Masks masks;
+    std::vector<camera_perception::Detection> detections;
+    cv_bridge::CvImageConstPtr image;
     try {
-        cv_ptr = cv_bridge::toCvShare(msg, sensor_msgs::image_encodings::BGR8);
-    } catch (cv_bridge::Exception& e) {
-        RCLCPP_ERROR(this->get_logger(), "cv_bridge exception: %s", e.what());
+        image = cv_bridge::toCvShare(msg, sensor_msgs::image_encodings::BGR8);
+        detections = yolo_->run(image->image, options_, masks);
+    } catch (const std::exception& e) {
+        // No mask at all is better than the mask of another image
+        RCLCPP_ERROR_THROTTLE(get_logger(), *get_clock(), 1000, "Image skipped: %s", e.what());
         return;
     }
+    const double latency = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
 
-    // 1. Run inference facade pipeline (downloads mask and coordinates asynchronously)
-    std::vector<uint8_t> mask_data;
-    auto detections = pipeline_->run(cv_ptr->image, config_, mask_data);
+    // The instance mask goes first: the fusion can run as soon as the semantic one arrives
+    const auto publish = [&msg](const auto& publisher, const cv::Mat& mask) {
+        auto out = std::make_unique<sensor_msgs::msg::Image>();
+        cv_bridge::CvImage(msg->header, "mono8", mask).toImageMsg(*out);
+        publisher->publish(std::move(out));
+    };
+    publish(instance_pub_, masks.instance);
+    publish(semantic_pub_, masks.semantic);
+    if (debug_->requested()) debug_->submit(msg->header, image->image, masks.semantic, detections);
 
-    // 2. Offload ROS message publishing and debug visuals to Active Object
-    if (viz_bridge_) {
-        viz_bridge_->enqueue(
-            msg->header, 
-            cv_ptr->image, 
-            mask_data, 
-            detections, 
-            cv_ptr->image.rows, 
-            cv_ptr->image.cols, 
-            config_);
+    const auto& times = yolo_->times();
+    if (stats_.is_open()) {
+        stats_ << rclcpp::Time(msg->header.stamp).nanoseconds() << ',' << latency << ',' << 1000.0 / latency << ',' << detections.size() << ','
+               << times.masks_on_gpu << ',' << times.preprocess << ',' << times.inference << ',' << times.postprocess << '\n';
     }
-
-    // 3. Profiling stats recording
-    auto end_node = std::chrono::high_resolution_clock::now();
-    double total_ms = std::chrono::duration<double, std::milli>(end_node - start_node).count();
-    double hz = 1000.0 / total_ms;
-
-    iter_count_++;
-    if (config_.export_stats && stats_file_.is_open() && iter_count_ > 1) {
-        auto now = this->get_clock()->now();
-        stats_file_ << now.nanoseconds() << "," << total_ms << "," << hz << "," 
-                    << detections.size() << "," << (config_.use_cuda_kernels ? 1 : 0) << ","
-                    << pipeline_->getPreprocessTime() << ","
-                    << pipeline_->getInferenceTime() << ","
-                    << pipeline_->getPostprocessTime() << "\n";
-    }
-    
-    if (iter_count_ > 1) {
-        RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), 500, "LATENCY: %.2f ms | FREQUENCY: %.2f Hz", total_ms, hz);
-    }
+    RCLCPP_INFO_THROTTLE(get_logger(), *get_clock(), 1000, "%zu cones, %.2f ms (pre %.2f, inference %.2f, masks %.2f on the %s)",
+                         detections.size(), latency, times.preprocess, times.inference, times.postprocess, times.masks_on_gpu ? "GPU" : "CPU");
 }
-
 
 RCLCPP_COMPONENTS_REGISTER_NODE(ZedPerceptionNode)

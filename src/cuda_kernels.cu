@@ -1,152 +1,139 @@
+// The kernels are also compiled for the CPU by test/test_kernels.cpp, which defines HOST_KERNEL_TEST
+// and replaces the CUDA keywords: that is how they are tested without a GPU.
+#ifndef HOST_KERNEL_TEST
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <device_launch_parameters.h>
-#include <cuda_fp16.h>
-#include <stdint.h>
 #include <math.h>
+#include <stdint.h>
+#endif
+
+#define MAX_DETECTIONS_SHARED 128  // kMaxDetections
+#define MASK_COEFFICIENTS 32       // kMaskCoefficients
+#define DETECTION_SIZE 38          // kDetectionSize
 
 /**
- * @brief CUDA kernel for high-performance image preprocessing.
- * Performs bilinear interpolation and normalization directly on GPU.
+ * @brief Resizes (bilinear, stretching the image), converts BGR(A) to planar RGB and scales to 0-1.
  */
 template <typename T>
-__global__ void preprocess_kernel_optimized(const uint8_t* src, T* dst, int src_w, int src_h, int dst_w, int dst_h, int channels) {
-    int dx = blockIdx.x * blockDim.x + threadIdx.x;
-    int dy = blockIdx.y * blockDim.y + threadIdx.y;
+__global__ void preprocess_kernel(const uint8_t* src, T* dst, int src_w, int src_h, int dst_w, int dst_h, int channels) {
+    const int dx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int dy = blockIdx.y * blockDim.y + threadIdx.y;
+    if (dx >= dst_w || dy >= dst_h) return;
 
-    if (dx < dst_w && dy < dst_h) {
-        float sx = (float)dx * (src_w - 1) / (dst_w - 1);
-        float sy = (float)dy * (src_h - 1) / (dst_h - 1);
+    // Pixel centres at half-integer coordinates, like cv::resize
+    const float sx = fminf(fmaxf((dx + 0.5f) * src_w / dst_w - 0.5f, 0.0f), src_w - 1.0f);
+    const float sy = fminf(fmaxf((dy + 0.5f) * src_h / dst_h - 0.5f, 0.0f), src_h - 1.0f);
+    const int x0 = (int)sx, y0 = (int)sy;
+    const int x1 = x0 + 1 < src_w ? x0 + 1 : x0;
+    const int y1 = y0 + 1 < src_h ? y0 + 1 : y0;
+    const float wx = sx - x0, wy = sy - y0;
 
-        int x0 = (int)sx;
-        int y0 = (int)sy;
-        int x1 = min(x0 + 1, src_w - 1);
-        int y1 = min(y0 + 1, src_h - 1);
-
-        float dx_weight = sx - x0;
-        float dy_weight = sy - y0;
-
-        int area = dst_w * dst_h;
-
-        for (int c = 0; c < 3; ++c) {
-            int channel_idx = 2 - c; // BGR to RGB
-            float p00 = src[(y0 * src_w + x0) * channels + channel_idx];
-            float p01 = src[(y0 * src_w + x1) * channels + channel_idx];
-            float p10 = src[(y1 * src_w + x0) * channels + channel_idx];
-            float p11 = src[(y1 * src_w + x1) * channels + channel_idx];
-
-            float val = (1.0f - dx_weight) * (1.0f - dy_weight) * p00 +
-                        dx_weight * (1.0f - dy_weight) * p01 +
-                        (1.0f - dx_weight) * dy_weight * p10 +
-                        dx_weight * dy_weight * p11;
-
-            dst[c * area + dy * dst_w + dx] = (T)(val / 255.0f);
-        }
+    for (int c = 0; c < 3; ++c) {
+        const int from = 2 - c;  // BGR to RGB
+        const float p00 = src[(y0 * src_w + x0) * channels + from];
+        const float p01 = src[(y0 * src_w + x1) * channels + from];
+        const float p10 = src[(y1 * src_w + x0) * channels + from];
+        const float p11 = src[(y1 * src_w + x1) * channels + from];
+        const float value = (1.0f - wy) * ((1.0f - wx) * p00 + wx * p01) + wy * ((1.0f - wx) * p10 + wx * p11);
+        dst[c * dst_w * dst_h + dy * dst_w + dx] = (T)(value / 255.0f);
     }
 }
 
 /**
- * @brief CUDA kernel for prototype reformatting (CHW to HWC).
- * Resolves cache misses by making mask prototypes contiguous for each pixel.
+ * @brief Prototypes from CHW to HWC, so that the 32 values of a pixel are contiguous in memory.
  */
 template <typename T>
 __global__ void reformat_prototypes_kernel(const T* src, T* dst, int w, int h, int channels) {
-    int x = blockIdx.x * blockDim.x + threadIdx.x;
-    int y = blockIdx.y * blockDim.y + threadIdx.y;
-
-    if (x < w && y < h) {
-        for (int c = 0; c < channels; ++c) {
-            dst[(y * w + x) * channels + c] = src[c * (w * h) + (y * w + x)];
-        }
-    }
+    const int x = blockIdx.x * blockDim.x + threadIdx.x;
+    const int y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= w || y >= h) return;
+    for (int c = 0; c < channels; ++c) dst[(y * w + x) * channels + c] = src[c * (w * h) + (y * w + x)];
 }
 
-#define MAX_DETECTIONS_SHARED 128
-
 /**
- * @brief Optimized mask post-processing kernel using Shared Memory Tiling.
- * Generates a semantic mask canvas by evaluating mask logits for each pixel.
+ * @brief Draws the semantic (class + 1) and instance (row + 1) masks.
+ *
+ * Every block loads the detections in shared memory once, instead of reading them for each pixel.
+ * Where cones overlap the highest confidence wins; the first row wins a tie. composeMasks() does the
+ * same on the CPU.
  */
-template <typename T>
-__global__ void postprocess_mask_kernel_optimized(
-    const T* output0,
-    const T* output1_hwc,
-    uint8_t* mask_canvas,
-    int canvas_w, int canvas_h,
-    float conf_threshold
-) {
-    __shared__ float s_coeffs[MAX_DETECTIONS_SHARED][32];
-    __shared__ float s_bboxes[MAX_DETECTIONS_SHARED][5];
-    __shared__ uint8_t s_class_ids[MAX_DETECTIONS_SHARED];
+template <typename D, typename P>
+__global__ void postprocess_mask_kernel(const D* detections, const P* prototypes_hwc, uint8_t* semantic, uint8_t* instance,
+                                        int canvas_w, int canvas_h, int input_w, int input_h, int proto_w, int proto_h,
+                                        int num_detections, float conf_threshold) {
+    __shared__ float s_coeffs[MAX_DETECTIONS_SHARED][MASK_COEFFICIENTS];
+    __shared__ float s_boxes[MAX_DETECTIONS_SHARED][5];
+    __shared__ uint8_t s_classes[MAX_DETECTIONS_SHARED];
 
-    int tid = threadIdx.y * blockDim.x + threadIdx.x;
-    int threads_per_block = blockDim.x * blockDim.y;
+    const int tid = threadIdx.y * blockDim.x + threadIdx.x;
+    const int threads_per_block = blockDim.x * blockDim.y;
+    const int count = num_detections < MAX_DETECTIONS_SHARED ? num_detections : MAX_DETECTIONS_SHARED;
+    const float scale_x = (float)canvas_w / input_w;
+    const float scale_y = (float)canvas_h / input_h;
 
-    // Collaborative loading into Shared Memory
-    for (int i = tid; i < MAX_DETECTIONS_SHARED; i += threads_per_block) {
-        const T* row = output0 + i * 38;
-        s_bboxes[i][0] = (float)row[0] * canvas_w / 640.0f;
-        s_bboxes[i][1] = (float)row[1] * canvas_h / 640.0f;
-        s_bboxes[i][2] = (float)row[2] * canvas_w / 640.0f;
-        s_bboxes[i][3] = (float)row[3] * canvas_h / 640.0f;
-        s_bboxes[i][4] = (float)row[4];
-        s_class_ids[i] = (uint8_t)row[5];
-        for (int c = 0; c < 32; ++c) s_coeffs[i][c] = (float)row[6 + c];
+    for (int i = tid; i < count; i += threads_per_block) {
+        const D* row = detections + i * DETECTION_SIZE;
+        s_boxes[i][0] = (float)row[0] * scale_x;
+        s_boxes[i][1] = (float)row[1] * scale_y;
+        s_boxes[i][2] = (float)row[2] * scale_x;
+        s_boxes[i][3] = (float)row[3] * scale_y;
+        s_boxes[i][4] = (float)row[4];
+        s_classes[i] = (uint8_t)((float)row[5] + 0.5f);
+        for (int c = 0; c < MASK_COEFFICIENTS; ++c) s_coeffs[i][c] = (float)row[6 + c];
     }
     __syncthreads();
 
-    int x = blockIdx.x * blockDim.x + threadIdx.x;
-    int y = blockIdx.y * blockDim.y + threadIdx.y;
-
+    const int x = blockIdx.x * blockDim.x + threadIdx.x;
+    const int y = blockIdx.y * blockDim.y + threadIdx.y;
     if (x >= canvas_w || y >= canvas_h) return;
 
-    uint8_t best_id = 0;
-    float max_conf = conf_threshold;
-
-    // Coordinate mapping to prototype space (160x160)
-    int px = x * 160 / canvas_w;
-    int py = y * 160 / canvas_h;
-    
-    // Contiguous access to HWC prototypes
-    const T* pixel_protos = output1_hwc + (py * 160 + px) * 32;
-
-    for (int i = 0; i < MAX_DETECTIONS_SHARED; ++i) {
-        float conf = s_bboxes[i][4];
-        if (conf < max_conf) continue;
-
-        // Bounding Box Check
-        if (x >= s_bboxes[i][0] && x <= s_bboxes[i][2] && y >= s_bboxes[i][1] && y <= s_bboxes[i][3]) {
-            float mask_logit = 0.0f;
-            #pragma unroll
-            for (int c = 0; c < 32; ++c) {
-                mask_logit += s_coeffs[i][c] * (float)pixel_protos[c];
-            }
-            // Sigmoid thresholding
-            if (1.0f / (1.0f + expf(-mask_logit)) > 0.5f) {
-                best_id = s_class_ids[i] + 1; // Class ID based semantic encoding
-                max_conf = conf;
-            }
-        }
+    const P* prototype = prototypes_hwc + ((y * proto_h / canvas_h) * proto_w + x * proto_w / canvas_w) * MASK_COEFFICIENTS;
+    int best = -1;
+    for (int i = 0; i < count; ++i) {
+        const float* box = s_boxes[i];
+        if (!(box[4] >= conf_threshold) || (best >= 0 && box[4] <= s_boxes[best][4])) continue;
+        if (x < box[0] || x > box[2] || y < box[1] || y > box[3]) continue;
+        float logit = 0.0f;
+        for (int c = 0; c < MASK_COEFFICIENTS; ++c) logit += s_coeffs[i][c] * (float)prototype[c];
+        if (logit > 0.0f) best = i;  // sigmoid(logit) > 0.5
     }
-    mask_canvas[y * canvas_w + x] = best_id;
+    semantic[y * canvas_w + x] = best >= 0 ? s_classes[best] + 1 : 0;
+    instance[y * canvas_w + x] = best + 1;
 }
 
+#ifndef HOST_KERNEL_TEST
+#include "cuda_kernels.hpp"
+
+static dim3 gridFor(int w, int h, dim3 block) { return dim3((w + block.x - 1) / block.x, (h + block.y - 1) / block.y); }
+
 extern "C" void launch_preprocess(const uint8_t* src, void* dst, int src_w, int src_h, int dst_w, int dst_h, int channels, bool is_fp16, cudaStream_t stream) {
-    dim3 block(16, 16);
-    dim3 grid((dst_w + block.x - 1) / block.x, (dst_h + block.y - 1) / block.y);
-    if (is_fp16) preprocess_kernel_optimized<half><<<grid, block, 0, stream>>>(src, (half*)dst, src_w, src_h, dst_w, dst_h, channels);
-    else preprocess_kernel_optimized<float><<<grid, block, 0, stream>>>(src, (float*)dst, src_w, src_h, dst_w, dst_h, channels);
+    const dim3 block(16, 16), grid = gridFor(dst_w, dst_h, block);
+    if (is_fp16) preprocess_kernel<half><<<grid, block, 0, stream>>>(src, (half*)dst, src_w, src_h, dst_w, dst_h, channels);
+    else preprocess_kernel<float><<<grid, block, 0, stream>>>(src, (float*)dst, src_w, src_h, dst_w, dst_h, channels);
 }
 
 extern "C" void launch_reformat_prototypes(const void* src, void* dst, int w, int h, int channels, bool is_fp16, cudaStream_t stream) {
-    dim3 block(16, 16);
-    dim3 grid((w + block.x - 1) / block.x, (h + block.y - 1) / block.y);
-    if (is_fp16) reformat_prototypes_kernel<half><<<grid, block, 0, stream>>>((half*)src, (half*)dst, w, h, channels);
-    else reformat_prototypes_kernel<float><<<grid, block, 0, stream>>>((float*)src, (float*)dst, w, h, channels);
+    const dim3 block(16, 16), grid = gridFor(w, h, block);
+    if (is_fp16) reformat_prototypes_kernel<half><<<grid, block, 0, stream>>>((const half*)src, (half*)dst, w, h, channels);
+    else reformat_prototypes_kernel<float><<<grid, block, 0, stream>>>((const float*)src, (float*)dst, w, h, channels);
 }
 
-extern "C" void launch_postprocess_mask(const void* output0, const void* output1_hwc, uint8_t* mask_canvas, int canvas_w, int canvas_h, float conf_threshold, bool is_fp16, cudaStream_t stream) {
-    dim3 block(16, 16);
-    dim3 grid((canvas_w + block.x - 1) / block.x, (canvas_h + block.y - 1) / block.y);
-    if (is_fp16) postprocess_mask_kernel_optimized<half><<<grid, block, 0, stream>>>((half*)output0, (half*)output1_hwc, mask_canvas, canvas_w, canvas_h, conf_threshold);
-    else postprocess_mask_kernel_optimized<float><<<grid, block, 0, stream>>>((float*)output0, (float*)output1_hwc, mask_canvas, canvas_w, canvas_h, conf_threshold);
+template <typename D, typename P>
+static void launchMask(const void* detections, const void* prototypes_hwc, uint8_t* semantic, uint8_t* instance,
+                       int canvas_w, int canvas_h, int input_w, int input_h, int proto_w, int proto_h,
+                       int num_detections, float conf_threshold, cudaStream_t stream) {
+    const dim3 block(16, 16), grid = gridFor(canvas_w, canvas_h, block);
+    postprocess_mask_kernel<D, P><<<grid, block, 0, stream>>>((const D*)detections, (const P*)prototypes_hwc, semantic, instance,
+        canvas_w, canvas_h, input_w, input_h, proto_w, proto_h, num_detections, conf_threshold);
 }
+
+extern "C" void launch_postprocess_mask(const void* detections, const void* prototypes_hwc, uint8_t* semantic, uint8_t* instance,
+                                        int canvas_w, int canvas_h, int input_w, int input_h, int proto_w, int proto_h,
+                                        int num_detections, float conf_threshold, bool detections_fp16, bool prototypes_fp16, cudaStream_t stream) {
+    auto launch = detections_fp16 ? (prototypes_fp16 ? launchMask<half, half> : launchMask<half, float>)
+                                  : (prototypes_fp16 ? launchMask<float, half> : launchMask<float, float>);
+    launch(detections, prototypes_hwc, semantic, instance, canvas_w, canvas_h, input_w, input_h, proto_w, proto_h,
+           num_detections, conf_threshold, stream);
+}
+#endif

@@ -1,41 +1,35 @@
 #pragma once
 
+#include "debug_publisher.hpp"
+#include "yolo26_tensorrt.hpp"
+
 #include <rclcpp/rclcpp.hpp>
 #include <sensor_msgs/msg/image.hpp>
-#include <sensor_msgs/msg/camera_info.hpp>
+
 #include <fstream>
 #include <memory>
-
-#include "camera_pipeline_config.hpp"
-#include "camera_perception_pipeline.hpp"
-#include "camera_visualization_bridge.hpp"
+#include <string>
 
 /**
  * @class ZedPerceptionNode
- * @brief Minimal ROS 2 wrapper for camera-based cone perception.
+ * @brief ROS 2 interface of the segmentation: publishes a semantic and an instance mask for every image.
  */
 class ZedPerceptionNode : public rclcpp::Node {
 public:
     explicit ZedPerceptionNode(const rclcpp::NodeOptions& options = rclcpp::NodeOptions());
-    ~ZedPerceptionNode() override;
 
 private:
-    void imageCallback(const sensor_msgs::msg::Image::SharedPtr msg);
-    void cameraInfoCallback(const sensor_msgs::msg::CameraInfo::SharedPtr msg);
-    void loadParametersToConfig();
-    rcl_interfaces::msg::SetParametersResult onParameterChange(const std::vector<rclcpp::Parameter>& parameters);
+    void onImage(const sensor_msgs::msg::Image::ConstSharedPtr& msg);
+    rcl_interfaces::msg::SetParametersResult onParameters(const std::vector<rclcpp::Parameter>& parameters);
+    static std::string findEngine(const std::string& path);
 
-    // ROS 2 Communication
+    camera_perception::SegmentationOptions options_;
+    std::unique_ptr<camera_perception::Yolo26nSeg> yolo_;
+    std::unique_ptr<camera_perception::DebugPublisher> debug_;
+
+    rclcpp::Publisher<sensor_msgs::msg::Image>::SharedPtr semantic_pub_;
+    rclcpp::Publisher<sensor_msgs::msg::Image>::SharedPtr instance_pub_;
     rclcpp::Subscription<sensor_msgs::msg::Image>::SharedPtr image_sub_;
-    rclcpp::Subscription<sensor_msgs::msg::CameraInfo>::SharedPtr info_sub_;
-    rclcpp::Node::OnSetParametersCallbackHandle::SharedPtr parameter_callback_handle_;
-    
-    // Core Components
-    camera_perception::CameraPipelineConfig config_;
-    std::unique_ptr<camera_perception::CameraPerceptionPipeline> pipeline_;
-    std::unique_ptr<camera_perception::CameraVisualizationBridge> viz_bridge_;
-    
-    sensor_msgs::msg::CameraInfo camera_info_;
-    std::ofstream stats_file_;
-    int iter_count_ = 0;
+    OnSetParametersCallbackHandle::SharedPtr parameter_handle_;
+    std::ofstream stats_;
 };

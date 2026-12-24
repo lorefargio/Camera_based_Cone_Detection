@@ -1,79 +1,79 @@
-cmake_minimum_required(VERSION 3.8)
-project(camera_perception)
+cmake_minimum_required(VERSION 3.18)
+project(camera_perception LANGUAGES CXX)
 
-# Enable CUDA
-enable_language(CUDA)
-
-if(CMAKE_COMPILER_IS_GNUCXX OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
-  add_compile_options(-Wall -Wextra -Wpedantic -O3)
+if(NOT CMAKE_BUILD_TYPE)
+  set(CMAKE_BUILD_TYPE Release)
 endif()
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-Wall> $<$<COMPILE_LANGUAGE:CXX>:-Wextra>)
 
-# Find ROS 2 packages
 find_package(ament_cmake REQUIRED)
-find_package(rclcpp REQUIRED)
-find_package(rclcpp_components REQUIRED)
-find_package(sensor_msgs REQUIRED)
-find_package(geometry_msgs REQUIRED)
-find_package(visualization_msgs REQUIRED)
-find_package(cv_bridge REQUIRED)
-find_package(image_transport REQUIRED)
-find_package(tf2_ros REQUIRED)
-find_package(tf2_geometry_msgs REQUIRED)
-
-# Find System Dependencies
 find_package(OpenCV REQUIRED)
-find_package(CUDA REQUIRED)
 
-# TensorRT must be found manually
+# Decoding of the model output, without CUDA: it is built and tested on every computer
+add_library(mask_decoder STATIC src/mask_decoder.cpp)
+set_target_properties(mask_decoder PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_include_directories(mask_decoder PUBLIC include ${OpenCV_INCLUDE_DIRS})
+target_link_libraries(mask_decoder PUBLIC ${OpenCV_LIBRARIES})
+
+# Node: needs CUDA and TensorRT
+include(CheckLanguage)
+check_language(CUDA)
 find_path(TENSORRT_INCLUDE_DIR NvInfer.h)
 find_library(TENSORRT_LIBRARY nvinfer)
-find_library(TENSORRT_PARSER nvonnxparser)
+if(CMAKE_CUDA_COMPILER AND TENSORRT_INCLUDE_DIR AND TENSORRT_LIBRARY)
+  if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
+    set(CMAKE_CUDA_ARCHITECTURES 75)  # Turing (T1000). For another GPU: -DCMAKE_CUDA_ARCHITECTURES=86
+  endif()
+  set(CMAKE_CUDA_STANDARD 17)
+  enable_language(CUDA)
+  find_package(CUDAToolkit REQUIRED)
+  find_package(rclcpp REQUIRED)
+  find_package(rclcpp_components REQUIRED)
+  find_package(sensor_msgs REQUIRED)
+  find_package(cv_bridge REQUIRED)
+  find_package(ament_index_cpp REQUIRED)
 
-if (CUDA_FOUND AND TENSORRT_LIBRARY)
-    message(STATUS "CUDA and TensorRT found. Enabling GPU features.")
-    include_directories(include ${OpenCV_INCLUDE_DIRS} ${TENSORRT_INCLUDE_DIR} ${CUDA_INCLUDE_DIRS})
+  add_library(camera_perception_core SHARED
+    src/yolo26_tensorrt.cpp
+    src/zed_perception_node.cpp
+    src/debug_publisher.cpp
+    src/cuda_kernels.cu
+  )
+  target_include_directories(camera_perception_core PUBLIC include ${TENSORRT_INCLUDE_DIR})
+  ament_target_dependencies(camera_perception_core PUBLIC rclcpp rclcpp_components sensor_msgs cv_bridge ament_index_cpp)
+  target_link_libraries(camera_perception_core PUBLIC mask_decoder CUDA::cudart ${TENSORRT_LIBRARY})
 
-    add_library(camera_perception_core SHARED
-      src/yolo26_tensorrt.cpp
-      src/zed_perception_node.cpp
-      src/camera_perception_pipeline.cpp
-      src/camera_visualization_bridge.cpp
-      src/cuda_kernels.cu
-    )
-    
-    set_target_properties(camera_perception_core PROPERTIES
-      CUDA_SEPARABLE_COMPILATION ON
-      CUDA_ARCHITECTURES "75" # T1000 is Turing (7.5)
-    )
-
-    target_link_libraries(camera_perception_core
-      ${OpenCV_LIBRARIES}
-      ${TENSORRT_LIBRARY}
-      ${TENSORRT_PARSER}
-      ${CUDA_CUDART_LIBRARY}
-      cuda
-    )
-    ament_target_dependencies(camera_perception_core
-      rclcpp rclcpp_components sensor_msgs geometry_msgs visualization_msgs cv_bridge image_transport tf2_ros tf2_geometry_msgs
-    )
-
-    rclcpp_components_register_node(camera_perception_core
-      PLUGIN "ZedPerceptionNode"
-      EXECUTABLE perception_node
-    )
-
-
-    install(TARGETS camera_perception_core perception_node
-      ARCHIVE DESTINATION lib
-      LIBRARY DESTINATION lib
-      RUNTIME DESTINATION lib/${PROJECT_NAME}
-    )
+  rclcpp_components_register_node(camera_perception_core
+    PLUGIN "ZedPerceptionNode"
+    EXECUTABLE perception_node
+  )
+  install(TARGETS camera_perception_core
+    ARCHIVE DESTINATION lib
+    LIBRARY DESTINATION lib
+    RUNTIME DESTINATION bin
+  )
 else()
-    message(WARNING "CUDA or TensorRT NOT found. Compilation will likely fail.")
+  message(WARNING "CUDA or TensorRT not found: the camera node is not built. "
+                  "scripts/pytorch_mask_node.py publishes the same masks without them.")
 endif()
 
-install(DIRECTORY include/ DESTINATION include)
-install(DIRECTORY launch/ DESTINATION share/${PROJECT_NAME}/launch)
-install(DIRECTORY models/ DESTINATION share/${PROJECT_NAME}/models)
+install(DIRECTORY launch config DESTINATION share/${PROJECT_NAME})
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/models)
+  install(DIRECTORY models DESTINATION share/${PROJECT_NAME})  # engines are built on the target computer, not versioned
+endif()
+install(PROGRAMS
+  scripts/pytorch_mask_node.py
+  scripts/run_benchmarks.py
+  scripts/compare_performance.py
+  DESTINATION lib/${PROJECT_NAME}
+)
+
+if(BUILD_TESTING)
+  find_package(ament_cmake_gtest REQUIRED)
+  ament_add_gtest(test_mask_decoder test/test_mask_decoder.cpp)
+  target_link_libraries(test_mask_decoder mask_decoder)
+endif()
 
 ament_package()
