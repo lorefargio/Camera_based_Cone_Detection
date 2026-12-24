@@ -10,7 +10,7 @@ Traditional CPU-side preprocessing (resizing, normalizing, and converting a BGR 
 
 ### `launch_preprocess`
 This kernel takes a raw BGR image in host memory and processes it on the GPU:
-*   **Bilinear Resizing**: Interlaced resizing to fit the YOLO model's input dimensions (e.g. $640 \times 640$).
+*   **Bilinear Resizing**: The image is stretched to the input of the model ($640 \times 640$), with pixel centres at half-integer coordinates like `cv::resize`. On 60 frames of the April bag, stretching found more cones than letterboxing (667 against 591) with the same classes.
 *   **Color Conversion & Layout Normalization**: Converts BGR to RGB, scales pixel values from $[0, 255]$ to $[0.0, 1.0]$, and reformats the memory from **HWC** to **CHW** layout required by the model.
 *   **Planar Conversion**: Employs FP16 or FP32 depending on engine specifications.
 
@@ -25,10 +25,10 @@ CHW Memory Layout (Sparse):
 [Channel 0: Pixel 0, 1, 2...] ... [Channel 1: Pixel 0, 1, 2...] ... [Channel 31: Pixel 0, 1...]
 ```
 
-During post-processing, computing the binary mask requires calculating a dot product between 32 coefficients and the 32 prototype channels for *every* pixel:
+During post-processing, computing the mask requires calculating a dot product between 32 coefficients and the 32 prototype channels for *every* pixel:
 $$\text{Mask}(x, y) = \sigma \left( \sum_{c=0}^{31} \text{coeff}_c \times \text{proto}(x, y, c) \right)$$
 
-In CHW layout, loading these 32 channels requires requesting 32 distinct memory addresses separated by thousands of bytes. This causes **non-coalesced memory transactions** and **saturates the PCIe/VRAM bandwidth**.
+In CHW layout, loading these 32 channels requires requesting 32 distinct memory addresses separated by thousands of bytes. This causes **non-coalesced memory transactions** in the memory of the GPU.
 
 ### `launch_reformat_prototypes` (CHW to HWC)
 We introduce an optimized transposition kernel that reorganizes the prototype tensor into **HWC** format on the GPU.
@@ -50,15 +50,21 @@ Without optimization, each GPU thread (one per canvas pixel) must read the 32 co
 We use **Shared Memory Tiling** to eliminate this redundancy:
 1.  **Cooperative Loading**: At the start of a thread block, threads cooperatively load the bounding boxes and 32 coefficients of the top 128 detections from Global Memory into the block's fast on-chip **Shared Memory**.
 2.  **Synchronization Barrier**: The block calls `__syncthreads()` to ensure all coefficients are loaded.
-3.  **Low-Latency Access**: All threads in the block access the coefficients from Shared Memory with near-zero latency, reducing Global Memory access to $\mathcal{O}(\text{Blocks} \times \text{Detections})$.
+3.  **Overlaps**: The most confident detection wins, and the first one in a tie. `composeMasks()` applies the same rule on the CPU, so the masks do not change when `adaptive_postprocess` switches between them.
+4.  **Low-Latency Access**: All threads in the block access the coefficients from Shared Memory with near-zero latency, reducing Global Memory access to $\mathcal{O}(\text{Blocks} \times \text{Detections})$.
 
 ---
 
-## 4. Pipeline Memory Lifecycle Management
+## 4. Memory and Errors
 
-Historically, CUDA memory buffers for mask canvasing were allocated as static global pointers inside the callback function. 
-In the refactored [camera_perception_pipeline.cpp](file:///Users/m2pro/Lidar_Camera_fusion_ws/src/Camera_based_Cone_Detection/src/camera_perception_pipeline.cpp), this is refactored to conform to class resource allocation principles (RAII):
+`Yolo26nSeg` owns every GPU buffer. Those of the image and of the masks are allocated for the size of the image, and again
+if it changes. Every CUDA and TensorRT call is checked: an error throws, and the node publishes no mask for that image
+instead of publishing the previous one again.
 
-*   **RAII Allocation**: Memory buffers (`d_mask_canvas_`) are owned by the `CameraPerceptionPipeline` instance.
-*   **Dynamic Reallocation**: If the incoming image resolution changes (e.g. changing camera mode), the pipeline dynamically frees the old buffer via `cudaFree` and allocates a new one via `cudaMalloc` in-place.
-*   **Destructor Cleanup**: The destructor safely cleans up all allocated GPU pointers, preventing memory leaks on node shutdown.
+---
+
+## 5. Tests without a GPU
+
+`test/test_mask_decoder.cpp` compiles `src/cuda_kernels.cu` for the CPU, with one thread per block, and compares the kernels
+with the CPU functions, in FP16 and FP32. This checks the arithmetic, **not** the behaviour on the GPU: shared memory between
+threads, the stream and TensorRT need a run on the target computer.

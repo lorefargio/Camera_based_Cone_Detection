@@ -4,80 +4,64 @@ A high-performance visual perception node designed to detect and segment traffic
 
 ---
 
-## 1. Decoupled Architecture
+## 1. Documentation
 
-Following our strict engineering standards, the node is structured using decoupled C++ classes to separate ROS 2 middleware from GPU calculation and visualization serialization:
+*   **[Architecture](docs/architecture.md)**: data flow, topics, classes, requirements of the engine.
+*   **[CUDA kernels](docs/cuda_optimizations.md)**: pre-processing, prototype layout, masks with shared memory.
+*   **[Threads and streams](docs/concurrency.md)**: synchronisation, and what each time measures.
 
+> The code was revised in December 2026 on a computer without an NVIDIA GPU. The decoding and the arithmetic of the kernels are
+> tested on the CPU; the node itself **still has to be built and run on the target computer**.
+
+---
+
+## 2. Build
+
+*   ROS 2 Humble, OpenCV
+*   CUDA Toolkit and TensorRT. Without them the package is built without the node: tests and scripts still work.
+
+```bash
+colcon build --packages-select camera_perception --cmake-args -DCMAKE_BUILD_TYPE=Release
 ```
-[Incoming Image msg] --> (ZedPerceptionNode ROS Wrapper)
-                                   |
-                             (cv::Mat Frame)
-                                   v
-                    (CameraPerceptionPipeline Facade)
-                                   |
-                  (TensorRT Inference & CUDA Kernels)
-                                   |
-                         (Detections & Canvas)
-                                   v
-                (CameraVisualizationBridge Active Object)
-                                   |
-                     (Asynchronous drawing & pub)
+
+The kernels are compiled for Turing GPUs (T1000). For another one add, for example, `-DCMAKE_CUDA_ARCHITECTURES=86`.
+The TensorRT engine must be built on the computer that runs it: put it in `models/` before building, or use `engine_path:=<file>`.
+
+---
+
+## 3. Run
+
+```bash
+# Images from a bag or from a ZED node that is already running
+ros2 launch camera_perception camera_perception_launch.py
+
+# Also starts the ZED driver
+ros2 launch camera_perception camera_perception_launch.py use_zed:=true
+```
+
+The parameters are in [config/camera_perception.yaml](config/camera_perception.yaml), and each one is also a launch argument.
+
+### Without an NVIDIA GPU
+
+`pytorch_mask_node.py` publishes the same topics with the PyTorch model (`pip install ultralytics`):
+
+```bash
+ros2 run camera_perception pytorch_mask_node.py --ros-args -p model_path:=best_yolo26.pt
 ```
 
 ---
 
-## 2. Technical Documentation Index
+## 4. Benchmarks
 
-For detailed theoretical derivations, CUDA performance details, and concurrency models, refer to:
-*   **[Pipeline Architecture](docs/architecture.md)**: Details the stage-by-stage data flow, facade layout, and active visualization bridge.
-*   **[CUDA Pipeline Optimization](docs/cuda_optimizations.md)**: Deep dive into the custom GPU preprocessing kernel, HWC memory transposition (solving L1/L2 cache misses), and Shared Memory Tiling for mask generation.
-*   **[Concurrency & Stream Synchronization](docs/concurrency.md)**: Explains the multi-threaded execution layout (Active Object) and the single-barrier CUDA stream synchronization (`cudaStreamSynchronize`) path.
-
----
-
-## 3. Build Dependencies
-
-Ensure your ROS 2 environment contains the following packages and system libraries before compilation:
-*   **ROS 2 Distribution**: Humble (or newer)
-*   **OpenCV**: Image processing library (`libopencv-dev`)
-*   **CUDA Toolkit**: Required for preprocessing, reformatting, and postprocessing GPU kernels.
-*   **TensorRT**: High-performance deep learning inference library.
-*   **ROS Packages**: `rclcpp`, `rclcpp_components`, `sensor_msgs`, `geometry_msgs`, `visualization_msgs`, `cv_bridge`, `image_transport`, `tf2_ros`, `tf2_geometry_msgs`.
-
----
-
-## 4. Compile & Run Instructions
-
-### Step 1: Compile the Package
-Compile the package inside your workspace with Release optimizations:
 ```bash
-colcon build --packages-select camera_perception --cmake-args -DCMAKE_BUILD_TYPE=Release --symlink-install
+ros2 run camera_perception run_benchmarks.py <bag> <engine> --pt best_yolo26.pt --output benchmark_results
 ```
 
-### Step 2: Source Setup Script
-```bash
-source install/setup.zsh
-```
+The same bag is played for each configuration:
 
-### Step 3: Launch Node
-Launch the camera perception component node (adaptive postprocessing is active by default):
-```bash
-ros2 launch camera_perception camera_perception_launch.py \
-    use_cuda_kernels:=true \
-    adaptive_postprocess:=true \
-    adaptive_threshold:=5 \
-    publish_debug:=true
-```
-
-### Step 4: Run Latency Benchmarks
-Compare custom CUDA kernels (with/without adaptation) against CPU-only baseline:
-```bash
-# 1. Run with CUDA Kernels and Adaptive Postprocessing enabled (default)
-ros2 launch camera_perception camera_perception_launch.py export_stats:=true use_cuda_kernels:=true adaptive_postprocess:=true
-
-# 2. Run with CPU baseline (downloads raw prototypes and does CPU postprocessing)
-ros2 launch camera_perception camera_perception_launch.py export_stats:=true use_cuda_kernels:=false
-
-# 3. Plot performance comparison
-python3 scripts/analyze_performance.py
-```
+| Name | Inference | Pre- and post-processing |
+| :--- | :--- | :--- |
+| `trt_cpu` | TensorRT | CPU |
+| `trt_cuda` | TensorRT | CUDA kernels |
+| `trt_adaptive` | TensorRT | CUDA, masks on the CPU with few detections |
+| `pytorch` | PyTorch | CPU |
