@@ -1,4 +1,4 @@
-// The kernels are also compiled for the CPU by test/test_kernels.cpp, which defines HOST_KERNEL_TEST
+// The kernels are also compiled for the CPU by test/test_mask_decoder.cpp, which defines HOST_KERNEL_TEST
 // and replaces the CUDA keywords: that is how they are tested without a GPU.
 #ifndef HOST_KERNEL_TEST
 #include <cuda_fp16.h>

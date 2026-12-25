@@ -1,6 +1,6 @@
 # CUDA Pipeline Optimization and Custom Kernels
 
-This document explains the custom CUDA kernels and memory optimizations implemented in the camera perception stack to achieve real-time inference rates exceeding 100Hz on edge computing hardware.
+This document explains the custom CUDA kernels and memory optimizations implemented in the camera perception stack to reduce the latency of the camera node. The current version has not been measured on a GPU yet.
 
 ---
 
